@@ -1,0 +1,1873 @@
+<?php
+namespace App\Http\Controllers;
+use Illuminate\Http\Request;
+use App\Http\Requests\TaskRequest;
+use App\Task;
+use App\TaskStatus;
+use App\TimeEntries;
+use App\TimeEntriesTransactions;
+use Entrust;
+use Validator;
+use Carbon\Carbon;
+
+
+Class TaskController extends Controller{
+    use BasicController;
+
+    protected $form = 'task-form';
+
+	public function index(){
+
+		if(!Entrust::can('list-task'))
+			return redirect('/home')->withErrors(trans('messages.permission_denied'));
+
+		$data = array(
+	        		trans('messages.option'),
+					trans('messages.title'),
+					trans('messages.client'),
+					trans('messages.sub').' '.trans('messages.client'),
+	        		trans('messages.status'),
+	        		trans('messages.task').'/'.trans('messages.service').' '.trans('messages.type'),
+	        		trans('messages.priority'),
+					trans('messages.period').' '.trans('messages.end').' '.trans('messages.date'),
+					trans('messages.receive').' '.trans('messages.date'),
+	        		trans('messages.due').' '.trans('messages.date'),
+	        		trans('messages.complete').' '.trans('messages.date'),
+					trans('messages.billed_status'),
+	        		trans('messages.user'),
+					'Spending Hrs.'
+        		);
+
+		$data = putCustomHeads($this->form, $data);
+		//array_push($data, 'Spending Hrs.');
+		$table_data['task-table'] = array(
+				'source' => 'task',
+				'title' => 'Task List',
+				'id' => 'task_table',
+				'data' => $data,
+				'form' => 'task-filter-form'
+			);
+
+		$task_categories = \App\TaskCategory::all()->pluck('name','id')->all();
+		$task_priorities = \App\TaskPriority::all()->pluck('name','id')->all();
+		$task_statuses = \App\TaskStatus::all()->pluck('name','id')->all();
+		$task_frequency = \App\TaskFrequency::all()->pluck('name','id')->all();
+		$clients = \App\CustomClient::all()->pluck('full_name_with_company_manager','id')->all();
+        $query = getAccessibleUser();
+        $users = $query->get()->pluck('full_name_with_designation','id')->all();
+		
+		$assets = ['datatable','summernote','tags','slider'];
+		$menu = 'task';
+		return view('task.index',compact('table_data','assets','menu','task_categories','task_priorities','users', 'task_statuses', 'task_frequency', 'clients'));
+	}
+
+	public function lists(Request $request){
+		if(!Entrust::can('list-task'))
+			return redirect('/home')->withErrors(trans('messages.permission_denied'));
+
+		$query = $this->fetchTask();
+		
+        if($request->has('task_category_id'))
+            $query->whereIn('task_category_id',$request->input('task_category_id'));
+
+        if($request->has('task_priority_id'))
+            $query->whereIn('task_priority_id',$request->input('task_priority_id'));
+
+		if($request->has('client_id'))
+            $query->where('client_id',$request->input('client_id'));
+				
+		if($request->has('task_status_id')){
+            $query->whereIn('task_status_id',$request->input('task_status_id'));	
+		}else{
+			$last_status_id = \App\TaskStatus::where('is_last', 1)->first()->id;
+			if($last_status_id){
+				$query->where('task_status_id','!=',$last_status_id);
+			}
+		}
+   
+		if($request->has('billed_id'))
+        	$query->where('billed',$request->input('billed_id'));	
+
+        if($request->has('user_id'))
+        	$query->whereHas('user',function($q) use($request){
+        		$q->whereIn('user_id',$request->input('user_id'));
+        	});
+
+        if($request->has('type') && $request->input('type') == 'owned')
+        	$query->where('user_id',\Auth::user()->id);
+        elseif($request->has('type') && $request->input('type') == 'assigned')
+        	$query->whereHas('user',function($q){
+        		$q->where('user_id',\Auth::user()->id);
+        	});
+			
+		if($request->has('receive_date_start') && $request->has('receive_date_end'))
+        	$query->whereBetween('receive_date',[$request->input('receive_date_start'),$request->input('receive_date_end')]);
+        
+		if($request->has('start_date_start') && $request->has('start_date_end'))
+        	$query->whereBetween('start_date',[$request->input('start_date_start'),$request->input('start_date_end')]);
+
+        if($request->has('due_date_start') && $request->has('due_date_end'))
+        	$query->whereBetween('due_date',[$request->input('due_date_start'),$request->input('due_date_end')]);
+
+        if($request->has('complete_date_start') && $request->has('complete_date_end'))
+        	$query->whereBetween('complete_date',[$request->input('complete_date_start'),$request->input('complete_date_end')]);
+
+        /*if($request->has('status')){
+        	if($request->input('status') == 'unassigned')
+        		$query->doesntHave('user');
+        	elseif($request->input('status') == 'pending')
+        		$query->whereBetween('progress',[0,99])->where('due_date','>',date('Y-m-d'));
+        	elseif($request->input('status') == 'complete')
+        		$query->where('progress','=',100);
+        	elseif($request->input('status') == 'overdue')
+        		$query->where('progress','<',100)->where('due_date','<',date('Y-m-d'));
+        }*/
+		//\Auth::user()->Profile->Designation->Department->id;	
+		/*** DEPARTMENT WISE Task Show  ***/
+		
+
+		$tasks = $query->get();
+
+        $col_ids = getCustomColId($this->form);
+        $values = fetchCustomValues($this->form);
+        $rows = array();
+
+        foreach($tasks as $task){
+			
+			$spendarray = \DB::table("time_entries")
+					->select(\DB::raw("SUM(hour) as hours"))
+					->where('task_id', $task->id)
+					->groupBy(\DB::raw("task_id"))
+					->first();
+			$spendHrs = round(isset($spendarray->hours) ? $spendarray->hours : 0, 2);
+
+        	/*$progress = $task->progress.'% <div class="progress progress-xs" style="margin-top:0px;">
+						  <div class="progress-bar progress-bar-'.progressColor($task->progress).'" role="progressbar" aria-valuenow="'.$task->progress.'" aria-valuemin="0" aria-valuemax="100" style="width: '.$task->progress.'%">
+						  </div>
+						</div>';*/
+			//$status = getTaskStatus($task);
+			
+			$status = '<span class="label" style="background:'.$task->TaskStatus->color.'">'.$task->TaskStatus->name.'</span>';
+        	$user_list_2 = '';
+        	foreach($task->user as $user){
+        		$user_list_2 .= '<li>'.$user->full_name.'</li> ';
+			}
+			$user_list = '<ol title="<ol>'.$user_list_2.'</ol>" data-toggle="tooltip" data-html="true" >';
+			$ij = 0;
+        	foreach($task->user as $user)
+        	{	
+				$user_list .= '<li>'.$user->full_name.'</li>';
+				$ij++;
+				if($ij==2) break;
+			}
+        	$user_list .= '</ol>';
+
+			$billedstatus = trans('messages.unbilled');
+			if($task->billed==2) $billedstatus = trans('messages.billed');
+			$row = array(
+				'<div class="btn-group btn-group-xs">'.
+				'<a href="/task/'.$task->id.'" class="btn btn-xs btn-default"> <i class="fa fa-arrow-circle-right" data-toggle="tooltip" title="'.trans('messages.view').'"></i></a>'.
+				(($task->StarredTask->where('user_id',\Auth::user()->id)->count()) ? 
+					('<a href="#" data-ajax="1" data-extra="&task_id='.$task->id.'" data-source="/task-starred" class="btn btn-xs btn-default"> <i class="fa fa-star starred" data-toggle="tooltip" title="'.trans('messages.remove').' '.trans('messages.favourite').'"></i></a>') : ('<a href="#" data-ajax="1" data-extra="&task_id='.$task->id.'" data-source="/task-starred" class="btn btn-xs btn-default"> <i class="fa fa-star-o" data-toggle="tooltip" title="'.trans('messages.mark').' '.trans('messages.as').' '.trans('messages.favourite').'"></i></a>')).
+				(Entrust::can('edit-task') ? '<a href="#" data-href="/task/'.$task->id.'/edit" class="btn btn-xs btn-default" data-toggle="modal" data-target="#myModal"> <i class="fa fa-edit" data-toggle="tooltip" title="'.trans('messages.edit').'"></i></a> ' : '').
+				(Entrust::can('delete-task') ? delete_form(['task.destroy',$task->id]) : '').
+				'</div>',
+				$task->title,
+				$task->TaskClient->full_name_with_company,
+				$task->TaskSubClient->name,
+				$status,
+				$task->TaskCategory->name,
+				$task->TaskPriority->name,
+				showDate($task->period_end_date),
+				showDate($task->receive_date),
+				showDate($task->due_date),
+				showDateTime($task->complete_date),
+				$billedstatus,
+				$user_list,
+				$spendHrs
+				);
+			$id = $task->id;
+			//\Auth::user()->Profile->Designation->Department->id;	
+			foreach($col_ids as $col_id)
+				array_push($row,isset($values[$id][$col_id]) ? $values[$id][$col_id] : '');
+			
+			//array_push($row,isset($task->wrkhours) ? $task->wrkhours : '');
+
+			$rows[] = $row;
+        }
+        $list['aaData'] = $rows;
+        return json_encode($list);
+	}
+
+	public function completed(){
+
+		if(!Entrust::can('list-task'))
+			return redirect('/home')->withErrors(trans('messages.permission_denied'));
+
+		$data = array(
+	        		trans('messages.option'),
+					trans('messages.title'),
+					trans('messages.client'),
+					trans('messages.sub').' '.trans('messages.client'),
+	        		trans('messages.status'),
+	        		trans('messages.task').'/'.trans('messages.service').' '.trans('messages.type'),
+	        		trans('messages.priority'),
+					trans('messages.period').' '.trans('messages.end').' '.trans('messages.date'),
+					trans('messages.receive').' '.trans('messages.date'),
+	        		trans('messages.due').' '.trans('messages.date'),
+	        		trans('messages.complete').' '.trans('messages.date'),
+					trans('messages.billed_status'),
+	        		trans('messages.user'),
+					'Spending Hrs.'
+        		);
+
+		$data = putCustomHeads($this->form, $data);
+		//array_push($data, 'Spending Hrs.');
+		$table_data['task-completed-table'] = array(
+				'source' => 'task/completed',
+				'title' => 'Completed Task List',
+				'id' => 'task_table',
+				'data' => $data,
+				'form' => 'task-filter-form'
+			);
+
+		$task_categories = \App\TaskCategory::all()->pluck('name','id')->all();
+		$task_priorities = \App\TaskPriority::all()->pluck('name','id')->all();
+		$task_statuses = \App\TaskStatus::all()->pluck('name','id')->all();
+		$task_frequency = \App\TaskFrequency::all()->pluck('name','id')->all();
+		$clients = \App\CustomClient::all()->pluck('full_name_with_company_manager','id')->all();
+        $query = getAccessibleUser();
+        $users = $query->get()->pluck('full_name_with_designation','id')->all();
+		
+		$assets = ['datatable','summernote','tags','slider'];
+		$menu = 'task-completed';
+		return view('task.completed',compact('table_data','assets','menu','task_categories','task_priorities','users', 'task_statuses', 'task_frequency', 'clients'));
+	}
+
+	public function completed_lists(Request $request){
+		if(!Entrust::can('list-task'))
+			return redirect('/home')->withErrors(trans('messages.permission_denied'));
+
+		$query = $this->fetchTask();
+		
+        if($request->has('task_category_id'))
+            $query->whereIn('task_category_id',$request->input('task_category_id'));
+
+        if($request->has('task_priority_id'))
+            $query->whereIn('task_priority_id',$request->input('task_priority_id'));
+
+		if($request->has('client_id'))
+            $query->where('client_id',$request->input('client_id'));
+				
+		$last_status_id = \App\TaskStatus::where('is_last', 1)->first()->id;
+		if($last_status_id){
+			$query->where('task_status_id',$last_status_id);
+		}
+		
+		if($request->has('billed_id'))
+        	$query->where('billed',$request->input('billed_id'));	
+
+        if($request->has('user_id'))
+        	$query->whereHas('user',function($q) use($request){
+        		$q->whereIn('user_id',$request->input('user_id'));
+        	});
+
+        if($request->has('type') && $request->input('type') == 'owned')
+        	$query->where('user_id',\Auth::user()->id);
+        elseif($request->has('type') && $request->input('type') == 'assigned')
+        	$query->whereHas('user',function($q){
+        		$q->where('user_id',\Auth::user()->id);
+        	});
+			
+		if($request->has('receive_date_start') && $request->has('receive_date_end'))
+        	$query->whereBetween('receive_date',[$request->input('receive_date_start'),$request->input('receive_date_end')]);
+        
+		if($request->has('start_date_start') && $request->has('start_date_end'))
+        	$query->whereBetween('start_date',[$request->input('start_date_start'),$request->input('start_date_end')]);
+
+        if($request->has('due_date_start') && $request->has('due_date_end'))
+        	$query->whereBetween('due_date',[$request->input('due_date_start'),$request->input('due_date_end')]);
+
+        if($request->has('complete_date_start') && $request->has('complete_date_end'))
+        	$query->whereBetween('complete_date',[$request->input('complete_date_start'),$request->input('complete_date_end')]);
+
+    
+		$tasks = $query->get();
+
+        $col_ids = getCustomColId($this->form);
+        $values = fetchCustomValues($this->form);
+        $rows = array();
+
+        foreach($tasks as $task){
+			
+			$spendarray = \DB::table("time_entries")
+					->select(\DB::raw("SUM(hour) as hours"))
+					->where('task_id', $task->id)
+					->groupBy(\DB::raw("task_id"))
+					->first();
+			$spendHrs = round(isset($spendarray->hours) ? $spendarray->hours : 0, 2);
+
+        	/*$progress = $task->progress.'% <div class="progress progress-xs" style="margin-top:0px;">
+						  <div class="progress-bar progress-bar-'.progressColor($task->progress).'" role="progressbar" aria-valuenow="'.$task->progress.'" aria-valuemin="0" aria-valuemax="100" style="width: '.$task->progress.'%">
+						  </div>
+						</div>';*/
+			//$status = getTaskStatus($task);
+			
+			$status = '<span class="label" style="background:'.$task->TaskStatus->color.'">'.$task->TaskStatus->name.'</span>';
+        	$user_list_2 = '';
+        	foreach($task->user as $user){
+        		$user_list_2 .= '<li>'.$user->full_name.'</li> ';
+			}
+			$user_list = '<ol title="<ol>'.$user_list_2.'</ol>" data-toggle="tooltip" data-html="true" >';
+			$ij = 0;
+        	foreach($task->user as $user)
+        	{	
+				$user_list .= '<li>'.$user->full_name.'</li>';
+				$ij++;
+				if($ij==2) break;
+			}
+        	$user_list .= '</ol>';
+
+			$billedstatus = '<a class="btn btn-xs btn-danger billedBtn" data-ajax="1" data-extra="&task_id='.$task->id.'" data-source="/task-billed"  > '.trans('messages.unbilled').'</a>';
+			if($task->billed==2) $billedstatus = '<a class="btn btn-xs btn-success billedBtn" data-ajax="1"  data-extra="&task_id='.$task->id.'" data-source="/task-billed" > '.trans('messages.billed').'</a>';
+			$row = array(
+				'<div class="btn-group btn-group-xs">'.
+				'<a href="/task/'.$task->id.'" class="btn btn-xs btn-default"> <i class="fa fa-arrow-circle-right" data-toggle="tooltip" title="'.trans('messages.view').'"></i></a>'.
+				(($task->StarredTask->where('user_id',\Auth::user()->id)->count()) ? 
+					('<a href="#" data-ajax="1" data-extra="&task_id='.$task->id.'" data-source="/task-starred" class="btn btn-xs btn-default"> <i class="fa fa-star starred" data-toggle="tooltip" title="'.trans('messages.remove').' '.trans('messages.favourite').'"></i></a>') : ('<a href="#" data-ajax="1" data-extra="&task_id='.$task->id.'" data-source="/task-starred" class="btn btn-xs btn-default"> <i class="fa fa-star-o" data-toggle="tooltip" title="'.trans('messages.mark').' '.trans('messages.as').' '.trans('messages.favourite').'"></i></a>')).
+				(Entrust::can('edit-task') ? '<a href="#" data-href="/task/'.$task->id.'/edit" class="btn btn-xs btn-default" data-toggle="modal" data-target="#myModal"> <i class="fa fa-edit" data-toggle="tooltip" title="'.trans('messages.edit').'"></i></a> ' : '').
+				(Entrust::can('delete-task') ? delete_form(['task.destroy',$task->id]) : '').
+				'</div>',
+				$task->title,
+				$task->TaskClient->full_name_with_company,
+				$task->TaskSubClient->name,
+				$status,
+				$task->TaskCategory->name,
+				$task->TaskPriority->name,
+				showDate($task->period_end_date),
+				showDate($task->receive_date),
+				showDate($task->due_date),
+				showDateTime($task->complete_date),
+				$billedstatus,
+				$user_list,
+				$spendHrs
+				);
+			$id = $task->id;
+			//\Auth::user()->Profile->Designation->Department->id;	
+			foreach($col_ids as $col_id)
+				array_push($row,isset($values[$id][$col_id]) ? $values[$id][$col_id] : '');
+			
+			//array_push($row,isset($task->wrkhours) ? $task->wrkhours : '');
+
+			$rows[] = $row;
+        }
+        $list['aaData'] = $rows;
+        return json_encode($list);
+	}
+
+	public function fetch(Request $request){
+		$query = $this->fetchTask();
+		$laststage = \DB::table("task_status")
+					->select('id')
+					->where('is_last', 1)
+					->first();
+					
+		if($request->input('type') == 'starred')
+		
+			if(Entrust::can('manage-all-task')){
+				$query->where('task_status_id','!=',$laststage->id)->where('due_date','=',date('Y-m-d'))->orderBy('due_date','asc');
+			}else{	
+				$query->where('task_status_id','!=',$laststage->id)->where('user_id','=',\Auth::user()->id)->where('due_date','=',date('Y-m-d'))->orderBy('due_date','asc');
+			}
+			/*$query->whereHas('starredTask',function($q) use($request){
+				$q->where('user_id','=',\Auth::user()->id);
+			})->orderBy('start_date','desc');*/
+		elseif($request->input('type') == 'owned')
+			$query->where('user_id','=',\Auth::user()->id)->orderBy('start_date','desc');
+		elseif($request->input('type') == 'overdue')
+				$query->where('task_status_id','!=',$laststage->id)->where('due_date','<',date('Y-m-d'))->orderBy('due_date','asc');
+		elseif($request->input('type') == 'pending')
+			$query->whereIn('task_status_id',['1','2','4'])->orderBy('due_date','asc');
+		elseif($request->input('type') == 'unassigned')
+			$query->doesntHave('user')->orderBy('start_date','desc');
+
+		$col_ids = getCustomColId($this->form);
+		
+		$tasks = $query->get();
+		$spendrecord = \DB::table("time_entries")
+					->select(\DB::raw("SUM(hour) as hours, task_id"))
+					->groupBy(\DB::raw("task_id"))
+					->get();
+
+		$type = $request->input('type');
+		$values = fetchCustomValues($this->form);
+		return view('task.fetch',compact('tasks','type', 'col_ids', 'values', 'spendrecord'))->render();
+	}
+
+	public function show(Task $task){
+		if(!$this->taskAccessible($task->id))
+			return redirect('/task')->withErrors(trans('messages.permission_denied'));
+		$task_statuses = \App\TaskStatus::all('name','id','color','is_last');	
+		if(\Auth::user()->Profile->Designation->Department->id != 1 ){
+			if($task->UserAdded->Profile->Designation->Department->id != \Auth::user()->Profile->Designation->Department->id){
+				return redirect('/task')->withErrors(trans('messages.permission_denied'));
+			}	
+		}
+		$runningseconds = $this->getRunningSecond($task->id);
+		$assets = ['summernote','tags','slider','timer'];
+		return view('task.show',compact('task','assets', 'task_statuses', 'runningseconds'));
+	}
+
+	public function detail(Request $request){
+		$columhead = putCustomHeads($this->form, array());
+		$col_ids = getCustomColId($this->form);
+        $values = fetchCustomValues($this->form);
+        $taskid = $request->input('id'); 
+
+        $customcols = array();
+        $i = 0;
+        foreach($col_ids as $col_id){
+        	$customcols[$i] = array();
+        	array_push($customcols[$i], $columhead[$i]);
+			array_push($customcols[$i],isset($values[$taskid][$col_id]) ? $values[$taskid][$col_id] : '');
+			$i++;
+		}		
+		$task = Task::find($request->input('id'));
+
+		$status = getTaskStatus($task,'lb-md');
+		$task_statuses = \App\TaskStatus::all('name','id','color','is_last');	
+		return view('task.detail',compact('task','status', 'customcols', 'task_statuses'))->render();
+	}
+
+	public function starred(Request $request){
+		if(!$this->taskAccessible($request->input('task_id'))){
+			if($request->has('ajax_submit')){
+	            $response = ['message' => trans('messages.permission_denied'), 'status' => 'error']; 
+	            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+	        }
+			return redirect('/task')->withErrors(trans('messages.permission_denied'));
+		}
+
+		$task = Task::find($request->input('task_id'));
+
+		if($task->StarredTask->where('user_id',\Auth::user()->id)->count())
+			\App\StarredTask::whereTaskId($task->id)->whereUserId(\Auth::user()->id)->delete();
+		else
+			\App\StarredTask::create(['task_id' => $task->id,'user_id' => \Auth::user()->id]);
+			
+		if($request->has('ajax_submit')){
+            $response = ['status' => 'success']; 
+            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+        }
+		return redirect('/task');
+	}
+
+    public function billed(Request $request){
+		if(!$this->taskAccessible($request->input('task_id'))){
+			if($request->has('ajax_submit')){
+	            $response = ['message' => trans('messages.permission_denied'), 'status' => 'error']; 
+	            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+	        }
+			return redirect('/task')->withErrors(trans('messages.permission_denied'));
+		}
+
+		$task = Task::find($request->input('task_id'));
+		$billed = $task->billed;
+		
+		if($task->billed == 1){
+			$task->billed = 2;
+			$billed = 2;
+		}else{
+			$task->billed = 1;
+			$billed = 1;
+		}	
+		$task->save();	
+
+		$this->logActivity(['module' => 'task', 'secondary_module'=>'billed_status', 'secondary_id'=> $billed, 'unique_id' => $task->id,'activity' => 'activity_billed_updated']);
+
+        if($request->has('ajax_submit')){
+            $response = ['message' => trans('messages.task').' Billed '.trans('messages.status').' '.trans('messages.updated'), 'status' => 'success']; 
+            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+        }
+		return redirect()->back()->withSuccess(trans('messages.task').' Billed '.trans('messages.status').' '.trans('messages.updated'));
+	}
+	
+	public function description(Request $request){
+		$task = Task::find($request->input('id'));
+		
+		return view('task.description',compact('task'));
+		return $task->description;
+	}
+
+	public function activity(Request $request){
+		$task = Task::find($request->input('id'));
+
+		$activities = \App\Activity::whereModule('task')->whereUniqueId($task->id)->orderBy('created_at','desc')->get();
+
+		return view('task.activity',compact('task','activities'))->render();
+	}
+
+	public function timeActivity(Request $request){
+		$activities = \App\TimeEntries::where('task_id', $request->input('id'))->orderBy('updated_at','desc')->with(['userprofiledetail' => function ($query) {
+			$query->select('user_id', 'first_name', 'last_name');
+		}])->get();
+		
+		return view('task.time_activity',compact('activities'))->render();
+	}
+
+	public function timeActivityEdit($id){
+		$timeEntries = \App\TimeEntries::where('id', $id)->orderBy('updated_at','desc')->with(['userprofiledetail' => function ($query) {
+			$query->select('user_id', 'first_name', 'last_name');
+		}])->first();
+    	if(!Entrust::can('manage-all-task'))
+            return view('global.error',['message' => trans('messages.permission_denied')]);
+
+        return view('task.edit_time_entries',compact('timeEntries'));
+	}
+	public function timeActivityUpdate($id,Request $request){
+		if(!Entrust::can('manage-all-task')){
+	        if($request->has('ajax_submit')){
+	            $response = ['message' => trans('messages.permission_denied'), 'status' => 'error']; 
+	            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+	        }
+			return redirect()->back()->withErrors(trans('messages.permission_denied'));
+		}
+		$timeEntries = TimeEntries::find($id);
+		$timeEntries->hour = $request->input('hour');
+        $timeEntries->save();
+
+		$this->logActivity(['module' => 'task','secondary_module' => 'time-entry','unique_id' => $timeEntries->task_id,'secondary_id' => $timeEntries->id,'activity' => 'activity_updated']);
+
+        if($request->has('ajax_submit')){
+            $response = ['message' => 'Time Entry '.trans('messages.updated'), 'status' => 'success']; 
+            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+        }
+        return redirect()->back()->withSuccess('Time Entry '.trans('messages.updated'));
+	}
+
+	public function comment(Request $request){
+		$task = Task::find($request->input('id'));
+		return view('task.comment',compact('task'))->render();
+	}
+
+	public function progress($id, Request $request){
+		if(!$this->taskAccessible($id)){
+			if($request->has('ajax_submit')){
+	            $response = ['message' => trans('messages.permission_denied'), 'status' => 'error']; 
+	            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+	        }
+			return redirect('/home')->withErrors(trans('messages.permission_denied'));
+		}
+
+		$task = Task::find($id);
+
+		$task->progress = $request->input('progress');
+		$task->wrkhours = $request->input('wrkhours');
+		
+		if($request->input('progress') == '100')
+			$task->complete_date = new \DateTime;
+		else
+			$task->complete_date = null;
+		$task->save();
+
+		$this->logActivity(['module' => 'task','unique_id' => $task->id,'activity' => 'activity_progress_updated']);
+
+        if($request->has('ajax_submit')){
+            $response = ['message' => trans('messages.task').' '.trans('messages.progress').' '.trans('messages.updated'), 'status' => 'success']; 
+            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+        }
+		return redirect()->back()->withSuccess(trans('messages.task').' '.trans('messages.progress').' '.trans('messages.updated'));	
+	}
+
+	public function status_progress($id, Request $request){
+		if(!$this->taskAccessible($id)){
+			if($request->has('ajax_submit')){
+	            $response = ['message' => trans('messages.permission_denied'), 'status' => 'error']; 
+	            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+	        }
+			return redirect('/home')->withErrors(trans('messages.permission_denied'));
+		}
+		$task = Task::find($id);
+		$statusid = $request->input('taskstatus');
+		$task->task_status_id = $statusid;
+		
+		$status = TaskStatus::find($statusid);
+		
+		if($status->is_last)
+			$task->complete_date = new \DateTime;
+		else
+			$task->complete_date = null;
+		
+		$task->save();	
+
+		$this->logActivity(['module' => 'task', 'secondary_module'=>'status', 'secondary_id'=> $statusid, 'unique_id' => $task->id,'activity' => 'activity_status_updated']);
+
+        if($request->has('ajax_submit')){
+            $response = ['message' => trans('messages.task').' '.trans('messages.status').' '.trans('messages.updated'), 'status' => 'success']; 
+            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+        }
+		return redirect()->back()->withSuccess(trans('messages.task').' '.trans('messages.status').' '.trans('messages.updated'));
+	}
+
+	public function billed_change($id, Request $request){
+		if(!$this->taskAccessible($id)){
+			if($request->has('ajax_submit')){
+	            $response = ['message' => trans('messages.permission_denied'), 'status' => 'error']; 
+	            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+	        }
+			return redirect('/home')->withErrors(trans('messages.permission_denied'));
+		}
+		$task = Task::find($id);
+		$billed = $request->input('billed');
+		$task->billed = $billed;
+		
+		$task->save();	
+
+		$this->logActivity(['module' => 'task', 'secondary_module'=>'billed_status', 'secondary_id'=> $billed, 'unique_id' => $task->id,'activity' => 'activity_billed_updated']);
+
+        if($request->has('ajax_submit')){
+            $response = ['message' => trans('messages.task').' Billed '.trans('messages.status').' '.trans('messages.updated'), 'status' => 'success']; 
+            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+        }
+		return redirect()->back()->withSuccess(trans('messages.task').' Billed '.trans('messages.status').' '.trans('messages.updated'));
+	}	
+	
+
+	public function task_start(Request $request){
+		$timerRun = TimeEntries::where([
+			['user_id', '=', \Auth::user()->id],
+			['final_submit_date', '=', null],
+			['is_submited', '=', 0]
+			])->where(function ($qury) {
+				$qury->where('is_pause', '=', 0)
+					  ->orWhere('is_pause', '=', null);
+			})->orderBy('id', 'DESC')->first();
+		if(!$this->taskAccessible($request->input('task_id')) || count($timerRun)){
+			if($request->has('ajax_submit')){
+	            $response = ['message' => trans('messages.permission_denied'), 'status' => 'error', 'redirect'=>'/task/'.$timerRun->task_id.'']; 
+	            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+	        }
+			return redirect('/task')->withErrors(trans('messages.permission_denied'));
+		}
+		
+		$task_id = $request->input('task_id');
+		$datetime = new \DateTime;
+		$timer = new TimeEntries;
+		$timer->task_id =  $task_id;
+		$timer->user_id =  \Auth::user()->id;
+		$timer->is_submited = 0;
+		$timer->hour = 0;
+		$timer->actual_hour = 0;
+		$timer->submit_date = $datetime;
+	    $timer->save();
+
+		$subtimer = new TimeEntriesTransactions;
+		$subtimer->time_entries_id =  $timer->id;
+		$subtimer->hour = 0;
+		$subtimer->submit_date = $datetime;
+	    $subtimer->save();
+		$this->logActivity(['module' => 'task','secondary_module' => 'timer_start','unique_id' => $task_id,'secondary_id' => $timer->id, 'activity' => 'activity_saved']);
+	    
+		if($request->has('ajax_submit')){
+            $response = ['message'=>'Task Started!', 'status' => 'success']; 
+            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+        }
+		return redirect('/task');
+	}
+
+	public function task_pause(Request $request){
+
+		if(!$this->taskAccessible($request->input('task_id'))){
+			if($request->has('ajax_submit')){
+	            $response = ['message' => trans('messages.permission_denied'), 'status' => 'error']; 
+	            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+	        }
+			return redirect('/task')->withErrors(trans('messages.permission_denied'));
+		}
+		
+		$finishTime = Carbon::now();
+		$task_id = $request->input('task_id');
+		$user_id =  \Auth::user()->id;
+		$timer = TimeEntries::where([
+					['task_id', '=', $task_id],
+					['user_id', '=', $user_id],
+					['final_submit_date', '=', null],
+					['is_submited', '=', 0]
+					])->first();
+		$timer_id = $timer->id;
+		$previosHour = $timer->hour;
+		$subtimer = TimeEntriesTransactions::where([
+			['time_entries_id', '=', $timer_id],
+			['end_date', '=', null]
+			])->first();
+		$subtimer_id = $subtimer->id;
+		$startTime = Carbon::parse($subtimer->submit_date);
+		$totalDuration = $finishTime->diffInSeconds($startTime);
+		$pausehour = $totalDuration / 3600;
+		$pausehour = round($pausehour, 2);
+		$subtimer->hour = $pausehour;
+		$subtimer->end_date = $finishTime; 
+		$subtimer->save();
+		
+		$timer->hour = $previosHour + $pausehour; 
+		$timer->actual_hour = $previosHour + $pausehour;
+		$timer->is_pause = 1;
+		$timer->save();
+
+
+		$this->logActivity(['module' => 'task','secondary_module' => 'timer_pause','unique_id' => $task_id,'secondary_id' => $timer_id,'activity' => 'activity_saved']);
+
+        if($request->has('ajax_submit')){
+            $response = ['message'=>'Task Paused!', 'status' => 'success']; 
+            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+        }
+        return redirect('/task')->withSuccess('Task Paused!');
+	}
+	
+	public function task_resume(Request $request){
+		$timerRun = TimeEntries::where([
+			['user_id', '=', \Auth::user()->id],
+			['final_submit_date', '=', null],
+			['is_submited', '=', 0]
+			])->where(function ($qury) {
+				$qury->where('is_pause', '=', 0)
+					  ->orWhere('is_pause', '=', null);
+			})->orderBy('id', 'DESC')->first();
+		if(!$this->taskAccessible($request->input('task_id')) || count($timerRun)){
+			if($request->has('ajax_submit')){
+	            $response = ['message' => trans('messages.permission_denied'), 'status' => 'error', 'redirect'=>'/task/'.$timerRun->task_id.'']; 
+	            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+	        }
+			return redirect('/task')->withErrors(trans('messages.permission_denied'));
+		}
+		$finishTime = Carbon::now();
+		$task_id = $request->input('task_id');
+		$user_id =  \Auth::user()->id;
+		$timer = TimeEntries::where([
+					['task_id', '=', $task_id],
+					['user_id', '=', $user_id],
+					['is_submited', '=', 0],
+					['final_submit_date', '=', null],
+					['is_pause', '=', 1]
+					])->first();
+		$timer_id = $timer->id;
+		$previosHour = $timer->hour;
+		$timer->is_pause = 0;
+		$timer->save();
+
+		$subtimer = new TimeEntriesTransactions;
+		$subtimer->time_entries_id =  $timer_id;
+		$subtimer->hour = 0;
+		$subtimer->submit_date = $finishTime;
+	    $subtimer->save();
+		$this->logActivity(['module' => 'task','secondary_module' => 'timer_resumed','unique_id' => $task_id,'secondary_id' => $timer->id, 'activity' => 'activity_saved']);
+	    
+		if($request->has('ajax_submit')){
+            $response = ['message'=>'Task Resumed!', 'status' => 'success']; 
+            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+        }
+		return redirect('/task');
+
+	}
+
+	public function task_stop(Request $request){
+
+		if(!$this->taskAccessible($request->input('task_id'))){
+			if($request->has('ajax_submit')){
+	            $response = ['message' => trans('messages.permission_denied'), 'status' => 'error']; 
+	            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+	        }
+			return redirect('/task')->withErrors(trans('messages.permission_denied'));
+		}
+		
+		$finishTime = Carbon::now();
+		$task_id = $request->input('task_id');
+		$user_id =  \Auth::user()->id;
+		$timer = TimeEntries::where([
+					['task_id', '=', $task_id],
+					['user_id', '=', $user_id],
+					['is_submited', '=', 0],
+					['final_submit_date', '=', null]
+					])->first();
+		$timer_id = $timer->id;
+		$previosHour = round($timer->hour, 2);
+		$pausehour = 0;
+		$subtimer = TimeEntriesTransactions::where([
+			['time_entries_id', '=', $timer_id],
+			['end_date', '=', null]
+			])->first();
+		if(count($subtimer)){	
+			$subtimer_id = $subtimer->id;
+			$startTime = Carbon::parse($subtimer->submit_date);
+			$totalDuration = $finishTime->diffInSeconds($startTime);
+			$pausehour = $totalDuration / 3600;
+			$pausehour = round($pausehour, 2);
+			$subtimer->hour = $pausehour;
+			$subtimer->end_date = $finishTime; 
+			$subtimer->save();
+		}
+		
+		$timer->hour = $previosHour + $pausehour;
+		$timer->actual_hour = $previosHour + $pausehour;
+		$timer->is_pause = null;
+		$timer->is_submited = 1;
+		$timer->final_submit_date = $finishTime;
+		$timer->save();
+
+		$this->logActivity(['module' => 'task','secondary_module' => 'timer_stop','unique_id' => $task_id,'secondary_id' => $timer_id,'activity' => 'activity_saved']);
+
+        if($request->has('ajax_submit')){
+            $response = ['message'=>'Task Stoped!', 'status' => 'success']; 
+            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+        }
+        return redirect('/task')->withSuccess('Task Stoped!');
+	}
+
+
+	public function edit(Task $task){
+		
+		if(!Entrust::can('edit-global-task')){
+			if($task->user_id != \Auth::user()->id || !Entrust::can('edit-task')){
+				return view('global.error',['message' => trans('messages.permission_denied')]);
+			}
+		}
+
+		if(\Auth::user()->Profile->Designation->Department->id != 1 ){
+			if($task->UserAdded->Profile->Designation->Department->id != \Auth::user()->Profile->Designation->Department->id){
+				return view('global.error',['message' => trans('messages.permission_denied')]);
+			}	
+		}
+
+		$task_categories = \App\TaskCategory::all()->pluck('name','id')->all();
+		$task_priorities = \App\TaskPriority::all()->pluck('name','id')->all();
+		$task_frequency = \App\TaskFrequency::all()->pluck('name','id')->all();
+        $query = getAccessibleUser();
+        $users = $query->get()->pluck('full_name_with_designation','id')->all();
+
+		$selected_user = array();
+		$custom_field_values = getCustomFieldValues($this->form,$task->id);
+		foreach($task->User as $user){ $selected_user[] = $user->id; }
+		$clients = \App\CustomClient::all()->pluck('full_name_with_company_manager','id')->all();
+		$subclients = \App\SubClient::where('client_id',$task->client_id)->get()->pluck('name', 'id')->all();
+        return view('task.edit',compact('task','task_categories','task_priorities','users','selected_user', 'clients','subclients','task_frequency','custom_field_values'));
+	}
+
+	public function store(TaskRequest $request, Task $task){
+		if(!Entrust::can('create-task')){
+	        if($request->has('ajax_submit')){
+	            $response = ['message' => trans('messages.permission_denied'), 'status' => 'error']; 
+	            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+	        }
+			return redirect('/home')->withErrors(trans('messages.permission_denied'));
+		}
+	
+        $validation = validateCustomField($this->form,$request);
+        
+        if($validation->fails()){
+            if($request->has('ajax_submit')){
+                $response = ['message' => $validation->messages()->first(), 'status' => 'error']; 
+                return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+            }
+            return redirect()->back()->withInput()->withErrors($validation->messages());
+        }
+		if(!$request->has('start_date')){
+			$request->merge(['start_date' => NULL]);
+		}
+		if(!$request->has('task_frequency_id')){
+			$request->merge(['task_frequency_id' => 1]);
+		}
+		
+		$data = $request->all();
+		$data['period_start_date'] = convertDate($data['period_start_date']);
+		$data['period_end_date'] = convertDate($data['period_end_date']);
+		$data['receive_date'] = convertDate($data['receive_date']);
+		$data['due_date'] = convertDate($data['due_date']);
+		$data['start_date'] = convertDate($data['start_date']);
+	    $task->fill($data);
+		$task->task_status_id = 1;
+	    $task->description = clean($request->input('description'));
+	    $task->user_id = \Auth::user()->id;
+		$task->save();
+	    $task->user()->sync(($request->input('user_id')) ? : []);
+		storeCustomField($this->form,$task->id, $data);
+		$this->logActivity(['module' => 'task','unique_id' => $task->id,'activity' => 'activity_added']);
+
+		if($request->input('task_assign_email') && $task->User->count()){
+			$template = \App\Template::whereSlug('task-assign-email')->first();
+			$body = ($template) ? $template->body : '';
+			$subject = ($template) ? $template->subject : '';
+			foreach($task->User as $user){
+
+				$body = $this->emailTemplate($body,$task,$user);
+	            $mail['subject'] = $subject;
+	            $mail['email'] = $user->email;
+
+		        \Mail::queue('emails.email', compact('body'), function($message) use ($mail){
+		            $message->to($mail['email'])->cc('noreply@task.initor-global.co.uk')->subject($mail['subject']);
+		        });
+		        $this->logEmail(array('to' => $mail['email'],'subject' => $mail['subject'],'body' => $body));
+			}
+		}
+
+        if($request->has('ajax_submit')){
+            $response = ['message' => trans('messages.task').' '.trans('messages.added'), 'status' => 'success']; 
+            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+        }
+		return redirect()->back()->withSuccess(trans('messages.task').' '.trans('messages.added'));	
+	}
+
+	public function emailTemplate($body,$task,$user){
+		$body = str_replace('[NAME]',$user->full_name,$body);
+		$body = str_replace('[USERNAME]',$user->username,$body);
+		$body = str_replace('[EMAIL]',$user->email,$body);
+		$body = str_replace('[DESIGNATION]',$user->Profile->Designation->name,$body);
+		$body = str_replace('[DEPARTMENT]',$user->Profile->Designation->Department->name,$body);
+		$body = str_replace('[TASK_TITLE]',$task->title,$body);
+		$body = str_replace('[TASK_CATEGORY]',$task->TaskCategory->name,$body);
+		$body = str_replace('[TASK_PRIORITY]',$task->TaskPriority->name,$body);
+		$body = str_replace('[TASK_RECEIVE_DATE]',showDate($task->receive_date),$body);
+		$body = str_replace('[TASK_START_DATE]',showDate($task->start_date),$body);
+		$body = str_replace('[TASK_DUE_DATE]',showDate($task->due_date),$body);
+		$body = str_replace('[TASK_OWNER_NAME]',$task->UserAdded->full_name,$body);
+		$body = str_replace('[TASK_OWNER_EMAIL]',$task->UserAdded->email,$body);
+		$body = str_replace('[TASK_OWNER_DESIGNATION]',$task->UserAdded->Profile->Designation->name,$body);
+		$body = str_replace('[TASK_OWNER_DEPARTMENT]',$task->UserAdded->Profile->Designation->Department->name,$body);
+        $body = str_replace('[CURRENT_DATE_TIME]',showDateTime(date('Y-m-d H:i:s')),$body);
+        $body = str_replace('[CURRENT_DATE]',showDate(date('Y-m-d')),$body);
+
+        return $body;
+	}
+
+	public function emailContent(Request $request){
+		$template = \App\Template::whereId($request->input('template_id'))->first();
+		$body = ($template) ? $template->body : '';
+		$subject = ($template) ? $template->subject : '';
+
+		$task = Task::find($request->input('task_id'));
+		$user = \App\User::find($request->input('user_id'));
+
+		$body = $this->emailTemplate($body,$task,$user);
+
+        $response = ['body' => $body, 'subject' => $subject,'status' => 'success']; 
+        return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+	}
+
+	public function userEmail($task_id,$user_id){
+		$task = Task::find($task_id);
+
+		if(!$task || $task->user_id != \Auth::user()->id)
+            return view('global.error',['message' => trans('messages.permission_denied')]);
+
+        $users = $task->User->pluck('id')->all();
+
+        if(!in_array($user_id, $users))
+            return view('global.error',['message' => trans('messages.permission_denied')]);
+
+        $templates = \App\Template::whereCategory('task')->pluck('name','id')->all();
+
+        return view('task.email',compact('task','templates','user_id'));
+	}
+
+	public function postUserEmail(Request $request, $task_id,$user_id){
+		$task = Task::find($task_id);
+
+		if(!$task || $task->user_id != \Auth::user()->id)
+            return view('global.error',['message' => trans('messages.permission_denied')]);
+
+        $users = $task->User->pluck('id')->all();
+
+        if(!in_array($user_id, $users))
+            return view('global.error',['message' => trans('messages.permission_denied')]);
+
+        $user = \App\User::find($user_id);
+
+    	$mail['email'] = $user->email;
+        $mail['subject'] = $request->input('subject');
+        $body = $request->input('body');
+
+        \Mail::send('emails.email', compact('body'), function($message) use ($mail){
+            $message->to($mail['email'])->subject($mail['subject']);
+        });
+        $this->logEmail(array('to' => $mail['email'],'subject' => $mail['subject'],'body' => $body));
+
+        $this->logActivity(['module' => 'task','unique_id' => $task->id,'activity' => 'activity_mail_sent']);
+        if($request->has('ajax_submit')){
+            $response = ['message' => trans('messages.mail').' '.trans('messages.sent'), 'status' => 'success']; 
+            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+        }
+        return redirect()->back()->withSuccess(trans('messages.mail').' '.trans('messages.sent'));
+	}
+
+	public function update(TaskRequest $request, Task $task){
+		if(!Entrust::can('edit-global-task')){
+			if(!Entrust::can('edit-task') || $task->user_id != \Auth::user()->id){
+				if($request->has('ajax_submit')){
+					$response = ['message' => trans('messages.permission_denied'), 'status' => 'error']; 
+					return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+				}
+				return redirect('/home')->withErrors(trans('messages.permission_denied'));
+			}
+		}
+
+        $validation = validateCustomField($this->form,$request);
+        
+        if($validation->fails()){
+            if($request->has('ajax_submit')){
+                $response = ['message' => $validation->messages()->first(), 'status' => 'error']; 
+                return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+            }
+            return redirect()->back()->withInput()->withErrors($validation->messages());
+        }
+        if(!$request->has('start_date')){
+			$request->merge(['start_date' => NULL]);
+		}
+		if(!$request->has('task_frequency_id')){
+			$request->merge(['task_frequency_id' => 1]);
+		}
+		$data = $request->all();
+		$data['period_start_date'] = convertDate($data['period_start_date']);
+		$data['period_end_date'] = convertDate($data['period_end_date']);
+		$data['receive_date'] = convertDate($data['receive_date']);
+		$data['due_date'] = convertDate($data['due_date']);
+		$data['start_date'] = convertDate($data['start_date']);
+		$task->fill($data);
+	    $task->description = clean($request->input('description'));
+		$task->save();
+	    $task->user()->sync(($request->input('user_id')) ? : []);
+		updateCustomField($this->form,$task->id, $data);
+		$this->logActivity(['module' => 'task','unique_id' => $task->id,'activity' => 'activity_updated']);
+		
+        if($request->has('ajax_submit')){
+            $response = ['message' => trans('messages.task').' '.trans('messages.updated'), 'status' => 'success']; 
+            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+        }
+		return redirect('/task')->withSuccess(trans('messages.task').' '.trans('messages.updated'));
+	}
+
+	public function destroy(Task $task, Request $request){
+		if(!Entrust::can('delete-task') || $task->user_id != \Auth::user()->id){
+	        if($request->has('ajax_submit')){
+	            $response = ['message' => trans('messages.permission_denied'), 'status' => 'error']; 
+	            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+	        }
+			return redirect('/home')->withErrors(trans('messages.permission_denied'));
+		}
+
+		$this->logActivity(['module' => 'task','unique_id' => $task->id,'activity' => 'activity_deleted']);
+		deleteCustomField($this->form, $task->id);
+		deleteTimeEntriesField($task->id);
+		$task->delete();
+        if($request->has('ajax_submit')){
+            $response = ['message' => trans('messages.task').' '.trans('messages.deleted'), 'status' => 'success']; 
+            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+        }
+        return redirect('/task')->withSuccess(trans('messages.task').' '.trans('messages.deleted'));
+	}
+
+	public function ratingType(Request $request){
+
+		$task = Task::find($request->input('task_id'));
+
+		if($task->user_id != \Auth::user()->id){
+	        if($request->has('ajax_submit')){
+	            $response = ['message' => trans('messages.permission_denied'), 'status' => 'error']; 
+	            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+	        }
+			return redirect('/home')->withErrors(trans('messages.permission_denied'));
+		}
+
+		$sub_task_rating = $request->input('sub_task_rating');
+
+		$task->sub_task_rating = $sub_task_rating;
+		$task->save();
+		$this->logActivity(['module' => 'task','secondary_module' => 'rating', 'unique_id' => $task->id,'activity' => 'activity_updated']);
+
+		if($request->has('ajax_submit')){
+            $response = ['message' => trans('messages.configuration').' '.trans('messages.saved'),'status' => 'success','redirect' => '/task/'.$task->id]; 
+            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+        }
+        return redirect()->back();
+	}
+	
+	public function destroyUserwise($user_id){
+		$tasks = Task::where('user_id',$user_id)->get();
+		foreach($tasks as $task){
+			deleteCustomField($this->form, $task->id);
+			deleteTimeEntriesField($task->id);
+			$task->delete();
+		}
+        return redirect('/task')->withSuccess('All '.trans('messages.task').'s '.trans('messages.deleted'));
+	}
+
+	public function rating($task_id,$user_id){
+		$task = Task::find($task_id);
+
+        $valid_user = Task::whereId($task_id)->whereHas('user',function($q) use($user_id){
+        	$q->where('user_id',$user_id);
+        })->count();
+
+		if($task->sub_task_rating || $task->user_id != \Auth::user()->id || !$valid_user)
+            return view('global.error',['message' => trans('messages.permission_denied')]);
+
+        $user_rating = '';
+        $user_comment = '';
+        foreach($task->user as $user){
+        	if($user->id == $user_id){
+        		$user_rating = $user->pivot->rating;
+        		$user_comment = $user->pivot->comment;
+        	}
+        }
+
+        $user = \App\User::find($user_id);
+		return view('task.rating',compact('task','user','user_rating','user_comment'));
+	}
+
+	public function listRating(Request $request){
+		$task = Task::find($request->input('task_id'));
+
+		if($task->sub_task_rating || !$task)
+			return;
+
+		return view('task.task_rating_list',compact('task'))->render();
+	}
+
+	public function storeRating(Request $request, $task_id,$user_id){
+		$task = Task::find($task_id);
+
+		if(!$task || $task->user_id != \Auth::user()->id){
+			if($request->has('ajax_submit')){
+	            $response = ['message' => trans('messages.permission_denied'), 'status' => 'error']; 
+	            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+	        }
+			return redirect('/task')->withErrors(trans('messages.permission_denied'));
+		}
+
+		if(!$task->sub_task_rating) {
+			$validation_rules['rating'] = 'required';
+
+	        $validation = Validator::make($request->all(),$validation_rules);
+
+	        if($validation->fails()){
+	            if($request->has('ajax_submit')){
+	                $response = ['message' => $validation->messages()->first(), 'status' => 'error']; 
+	                return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+	            }
+	            return redirect()->back()->withErrors($validation->messages()->first());
+	        }
+		}
+
+		if(!$task->sub_task_rating){
+	        $task->user()->sync([$user_id => [
+					'rating' => $request->input('rating'),
+					'comment' => ($request->has('comment')) ? $request->input('comment') : null
+				]], false); 
+		} else {
+			$rating = $request->input('rating');
+			$comment = $request->input('comment');
+			foreach($task->SubTask as $sub_task){
+				$sub_task_rating = \App\SubTaskRating::firstOrNew(['sub_task_id' => $sub_task->id,'user_id' => $user_id]);
+				$sub_task_rating->sub_task_id = $sub_task->id;
+				$sub_task_rating->user_id = $user_id;
+				$sub_task_rating->rating = $rating[$sub_task->id];
+				$sub_task_rating->comment = $comment[$sub_task->id];
+				$sub_task_rating->save();
+			}
+		}
+
+		$this->logActivity(['module' => 'task','secondary_module' => 'rating', 'unique_id' => $task->id,'activity' => 'activity_updated']);
+
+        if($request->has('ajax_submit')){
+            $response = ['message' => trans('messages.rating').' '.trans('messages.saved'), 'status' => 'success','refresh_table' => ($task->sub_task_rating ? 'sub-task-rating-table' : 'task-rating-table') ,'refresh_content' => 'load-task-activity']; 
+            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+        }
+		return redirect('/task/'.$task->id)->withSuccess(trans('messages.rating').' '.trans('messages.saved'));
+	}
+
+	public function destroyTaskRating(Request $request){
+		$task = Task::find($request->input('task_id'));
+
+		if($task->sub_task_rating || !$task || $task->user_id != \Auth::user()->id){
+			if($request->has('ajax_submit')){
+	            $response = ['message' => trans('messages.permission_denied'), 'status' => 'error']; 
+	            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+	        }
+			return redirect('/task')->withErrors(trans('messages.permission_denied'));
+		}
+
+		$task->user()->sync([$request->input('user_id') => [
+				'rating' => null,
+				'comment' => null
+			]], false); 
+
+		$this->logActivity(['module' => 'task','secondary_module' => 'rating', 'unique_id' => $task->id,'activity' => 'activity_deleted']);
+
+        if($request->has('ajax_submit')){
+            $response = ['message' => trans('messages.rating').' '.trans('messages.deleted'), 'status' => 'success','refresh_content' => 'load-task-activity']; 
+            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+        }
+		return redirect('/task/'.$task->id)->withSuccess(trans('messages.rating').' '.trans('messages.deleted'));
+	}
+
+	public function subTaskRating($task_id,$user_id){
+		$task = Task::find($task_id);
+		$user = \App\User::find($user_id);
+
+        $users = $task->user()->pluck('user_id')->all();
+
+		if(!$task->sub_task_rating || !$task || !$user || $task->user_id != \Auth::user()->id || !in_array($user->id,$users))
+            return view('global.error',['message' => trans('messages.permission_denied')]);
+
+        if(!$task->SubTask->count())
+            return view('global.error',['message' => trans('messages.no_sub_task_found')]);
+
+        return view('task.sub_task_rating',compact('task','user'));
+	}
+
+	public function listSubTaskRating(Request $request){
+		$task = Task::find($request->input('task_id'));
+
+		if(!$task->sub_task_rating || !$task)
+			return;
+
+		return view('task.sub_task_rating_list',compact('task'))->render();
+	}
+
+	public function showSubTaskRating($task_id,$user_id){
+		$task = \App\Task::find($task_id);
+        $user = \App\User::find($user_id);
+
+        $users = $task->user()->pluck('user_id')->all();
+
+		if(!$task->sub_task_rating || !$task || !$user || $task->user_id != \Auth::user()->id || !in_array($user->id,$users))
+            return view('global.error',['message' => trans('messages.permission_denied')]);
+
+        return view('task.sub_task_rating_view',compact('task','user'));
+	}
+
+	public function destroySubTaskRating(Request $request){
+		$task = Task::find($request->input('task_id'));
+
+		if(!$task->sub_task_rating || !$task || $task->user_id != \Auth::user()->id){
+			if($request->has('ajax_submit')){
+	            $response = ['message' => trans('messages.permission_denied'), 'status' => 'error']; 
+	            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+	        }
+			return redirect('/task')->withErrors(trans('messages.permission_denied'));
+		}
+
+		$sub_tasks = $task->SubTask->pluck('id')->all();
+
+		$sub_task_rating = \App\SubTaskRating::whereIn('sub_task_id',$sub_tasks)->whereUserId($request->input('user_id'))->get();
+
+		if(!$sub_task_rating->count()){
+			if($request->has('ajax_submit')){
+	            $response = ['message' => trans('messages.invalid_link'), 'status' => 'error']; 
+	            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+	        }
+			return redirect('/task')->withErrors(trans('messages.invalid_link'));
+		}
+
+		\App\SubTaskRating::whereIn('sub_task_id',$sub_tasks)->whereUserId($request->input('user_id'))->delete();
+
+		$this->logActivity(['module' => 'task','secondary_module' => 'rating', 'unique_id' => $task->id,'activity' => 'activity_deleted']);
+
+        if($request->has('ajax_submit')){
+            $response = ['message' => trans('messages.rating').' '.trans('messages.deleted'), 'status' => 'success','refresh_content' => 'load-task-activity']; 
+            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+        }
+		return redirect('/task/'.$task->id)->withSuccess(trans('messages.rating').' '.trans('messages.deleted'));
+	}
+
+	public function userTaskRating(){
+
+        $data = array(
+        		trans('messages.user'),
+        		trans('messages.total').' '.trans('messages.task'),
+        		trans('messages.complete').' '.trans('messages.task'),
+        		trans('messages.overdue').' '.trans('messages.task'),
+        		trans('messages.rating')
+        		);
+
+        $menu = 'report,user_task_rating';
+        $table_data['user-task-rating-table'] = array(
+			'source' => 'user-task-rating',
+			'title' => 'User Task Rating',
+			'id' => 'user-task-rating-table',
+			'form' => 'user-task-rating-form',
+			'data' => $data
+		);
+
+        $designations = \App\Designation::whereIn('id',getDesignation(\Auth::user()))->get()->pluck('full_designation','id')->all();
+        $locations = \App\Location::all()->pluck('name','id')->all();
+		$assets = ['datatable'];
+
+		return view('task.user_task_rating',compact('table_data','menu','assets','designations','locations'));
+	}
+
+	
+	public function userTaskRatingLists(Request $request){
+
+        $rows=array();
+
+        $query = getAccessibleUser();
+
+        if($request->has('designation_id'))
+            $query->whereHas('profile',function($q) use ($request){
+                $q->whereIn('designation_id',$request->input('designation_id'));
+            });
+
+        $location = ($request->has('location_id')) ? \App\Location::whereIn('id',$request->input('location_id'))->get()->pluck('id')->all() : null;
+
+        $users = $query->get();
+
+		foreach($users as $user){
+
+            $user_location = getLocation($user->id);
+
+			$rating = 0;
+			$completed_task = $user->Task->where('progress','100')->count();
+			$overdue_task = $user->Task->filter(function($item){
+					return (data_get($item, 'progress') < '100');
+				})->filter(function($item) {
+					return (data_get($item, 'due_date') < date('Y-m-d'));
+				})->count();
+			$total_task = $user->Task->count();
+			foreach($user->Task as $task){
+				if($task->sub_task_rating)
+					$rating += getSubTaskRating($task->id,$user->id,1);
+				else
+					$rating += $task->pivot['rating'];
+			}
+
+			$average_rating = ($total_task) ? $rating/$total_task : 0;
+
+			if(!$location || ($user_location && in_array($user_location->location_id, $location)))
+			$rows[] = array(
+				$user->full_name_with_designation,
+				$total_task,
+				$completed_task,
+				$overdue_task,
+				getRatingStar($average_rating)
+			);
+		}
+        $list['aaData'] = $rows;
+        return json_encode($list);
+	}
+
+	public function userTaskSummary(){
+
+        $query = getAccessibleUser();
+
+        $users = $query->get()->pluck('full_name_with_designation','id')->all();
+
+        $data = array(
+        		trans('messages.option'),
+				trans('messages.client'),
+				trans('messages.sub').' '.trans('messages.client'),
+        		trans('messages.title'),
+				trans('messages.period').' '.trans('messages.end').' '.trans('messages.date'),
+				trans('messages.status'),
+        		trans('messages.task').'/'.trans('messages.service').' '.trans('messages.type'),
+        		trans('messages.priority'),
+        		trans('messages.due').' '.trans('messages.date'),
+        		trans('messages.task').' '.trans('messages.complete').' '.trans('messages.date'),
+				trans('messages.submit').' '.trans('messages.date'),
+        		trans('messages.total').' '.trans('messages.hour'),
+				'Estimated '.trans('messages.hour'),
+        		);
+
+        $menu = 'report,user_task_summary';
+        $table_data['user-task-summary-table'] = array(
+			'source' => 'user-task-summary',
+			'title' => 'User Task Summary',
+			'id' => 'user-task-summary-table',
+			'form' => 'user-task-summary-form',
+			'data' => $data
+		);
+
+		$task_categories = \App\TaskCategory::all()->pluck('name','id')->all();
+		$task_priorities = \App\TaskPriority::all()->pluck('name','id')->all();
+
+		$assets = ['datatable','slider'];
+
+		return view('task.user_task_summary',compact('table_data','menu','assets','users','task_categories','task_priorities'));
+	}
+
+	public function userTaskSummaryLists(Request $request){
+
+		$query = TimeEntries::with('task')->where('user_id',$request->input('user_id'));
+	
+		
+        if($request->has('task_category_id')){
+			$query->whereHas('task',function($q) use($request){
+				$q->whereIn('task_category_id',$request->input('task_category_id'));
+			});
+		}
+
+        if($request->has('task_priority_id')){
+			$query->whereHas('task',function($q) use($request){
+				$q->whereIn('task_priority_id',$request->input('task_priority_id'));
+			});
+		}
+
+        if($request->has('start_date_start') && $request->has('start_date_end'))
+        	$query->whereBetween('final_submit_date',[$request->input('start_date_start'),$request->input('start_date_end')]);
+
+        /*if($request->has('due_date_start') && $request->has('due_date_end'))
+        	$query->whereBetween('due_date',[$request->input('due_date_start'),$request->input('due_date_end')]); */
+
+		if($request->has('complete_date_start') && $request->has('complete_date_end')){
+			$query->whereHas('task',function($q) use($request){
+				$q->whereBetween('complete_date',[$request->input('complete_date_start'),$request->input('complete_date_end')]);
+			});
+		}
+
+        $tasks = $query->get();
+
+        $rows= array();
+        $col_ids = getCustomColId($this->form);
+		$values = fetchCustomValues($this->form);
+
+        foreach($tasks as $t){
+
+        	$progress = '';
+            
+			/*if($task->sub_task_rating)
+				$rating = getSubTaskRating($task->id,$request->input('user_id'),1);
+			else
+				$rating = $task->pivot['rating'];*/
+			$TotalHours = 0;
+			$status = '<span class="label" style="background:'.$t->task->TaskStatus->color.'">'.$t->task->TaskStatus->name.'</span>';
+            $row = array(
+        		'<div class="btn-group btn-group-xs">'.
+					'<a href="/task/'.$t->task->id.'" class="btn btn-xs btn-default"> <i class="fa fa-arrow-circle-right" data-toggle="tooltip" title="'.trans('messages.view').'"></i></a>
+				</div>',
+				$t->task->taskclient->fullname_with_company,
+				($t->task)?$t->task->taskSubClient->name:'',
+        		$t->task->title,
+				($t->task)?showDateTime($t->task->period_end_date):'',
+				$status,
+        		$t->task->TaskCategory->name,
+        		$t->task->TaskPriority->name,
+        		showDate($t->task->due_date),
+				showDate($t->task->complete_date),
+        		showDateTime($t->final_submit_date),
+        		round($t->hour,2)
+        		);
+				
+			$id = $t->task->id;
+			foreach($col_ids as $col_id)
+				array_push($row,isset($values[$id][$col_id]) ? $values[$id][$col_id] : '');	
+        	$rows[] = $row;	
+        }
+            
+        $list['aaData'] = $rows;
+        return json_encode($list);
+	}
+
+	public function clientTaskSummary(){
+        $data = array(
+				trans('messages.option'),
+        		trans('messages.task'),
+				trans('messages.status'),
+				trans('messages.task').'/'.trans('messages.service').' '.trans('messages.type'),
+        		trans('messages.priority'),
+        		trans('messages.complete').' '.trans('messages.date'),
+        		'Allocated To',
+        		'Userwise Hours',
+				trans('messages.total').' '.trans('messages.hour'),
+				'Estimated '.trans('messages.hour'),
+        		);
+
+        $menu = 'report,client_task_summary';
+        $table_data['client-task-summary-table'] = array(
+			'source' => 'client-task-summary',
+			'title' => 'User Task Rating',
+			'id' => 'client-task-summary-table',
+			'form' => 'client-task-summary-form',
+			'data' => $data
+		);
+		/*
+		$query = \App\User::with('profile')->whereHas('profile',function($qry){
+            $qry->where('designation_id','3');
+        });
+        $managers = $query->get()->pluck('full_name_with_designation','id')->all();
+		$query = getAccessibleUser();
+        $users = $query->get()->pluck('full_name','id')->all();*/
+		
+		$query = getAccessibleClient();
+		$clients = $query->get()->pluck('full_name_with_company','id')->all();
+
+		$task_categories = \App\TaskCategory::all()->pluck('name','id')->all();
+		$task_priorities = \App\TaskPriority::all()->pluck('name','id')->all();
+        $assets = ['datatable'];
+
+		return view('task.client_task_summary',compact('table_data','menu','assets','clients','task_categories','task_priorities'));
+	}
+
+	public function clientTaskSummaryLists(Request $request)
+	{
+		$rows=array();
+		if($request->has('client_id')){
+
+			$query = Task::where('client_id', $request->input('client_id'));
+
+			if($request->has('report_date_start') && $request->has('report_date_end')){
+					$start = $request->input('report_date_start');
+					$end = $request->input('report_date_end');
+					$query->whereBetween('complete_date',[$start, $end]);
+			}	
+			if($request->has('start_date_start') && $request->has('start_date_end')){
+				$start = $request->input('start_date_start');
+				$end = $request->input('start_date_end');
+				$query->whereBetween('start_date',[$start, $end]);
+			}	
+			
+			if($request->has('task_category_id'))
+				$query->whereIn('task_category_id',$request->input('task_category_id'));
+
+			if($request->has('task_priority_id'))
+				$query->whereIn('task_priority_id',$request->input('task_priority_id'));
+			
+
+			$tasks = $query->get();
+			$col_ids = getCustomColId($this->form);
+			$values = fetchCustomValues($this->form);
+			foreach($tasks as $task){
+				
+				$user_list = '<ol>';
+				foreach($task->user as $user)
+					$user_list .= '<li>'.$user->full_name.'</li>';
+				$user_list .= '</ol>';
+				$user_time_list = '<ol>';
+				$TotalHours = 0;
+				$timeentries = TimeEntries::groupBy('user_id')
+						->where('task_id',$task->id)
+						->selectRaw('sum(hour) as sum, user_id')
+						->with('UserProfileDetail')->get();
+
+				foreach($timeentries as $time){
+					$user_time_list .= '<li>'.$time->userprofiledetail->first_name.' '.$time->userprofiledetail->last_name.': '.round($time->sum,2).'</li>';
+					$TotalHours += $time->sum;
+				}
+				$status = '<span class="label" style="background:'.$task->TaskStatus->color.'">'.$task->TaskStatus->name.'</span>';
+				$user_time_list .= '</ol>';
+				
+				$row = array(
+					'<div class="btn-group btn-group-xs">'.
+						'<a href="/task/'.$task->id.'" class="btn btn-xs btn-default"> <i class="fa fa-arrow-circle-right" data-toggle="tooltip" title="'.trans('messages.view').'"></i></a>
+					</div>',
+					$task->title,
+					$status,
+					$task->TaskCategory->name,
+        			$task->TaskPriority->name,
+					showDateTime($task->complete_date),
+					$user_list,
+					$user_time_list,
+					round($TotalHours,2)					
+				);
+				$id = $task->id;
+				foreach($col_ids as $col_id)
+					array_push($row,isset($values[$id][$col_id]) ? $values[$id][$col_id] : '');
+
+				$rows[] = $row;		
+			}
+		}
+        $list['aaData'] = $rows;
+		
+        return json_encode($list);
+	}
+
+    public function clientSummary(){
+        
+		$menu = 'report,client_summary';
+        
+		$query = getAccessibleClient();
+		$clients = $query->get()->pluck('full_name_with_company','id')->all();
+
+		$assets = ['datatable'];
+
+		return view('task.client_summary',compact('menu','assets','clients'));
+	}
+
+	public function clientSummaryLists(Request $request)
+	{
+		$rows=array();
+		$columns = array();
+		$datas = array();
+		$tfoot_table = '';
+		if($request->has('client_id') && $request->has('report_date_start') && $request->has('report_date_end')){
+
+			$user_list = \App\User::get()->pluck('full_name','id')->all();
+			$query = \App\Task::where('client_id', $request->input('client_id'));
+
+			
+			if($request->has('report_date_start') && $request->has('report_date_end')){
+					$start = $request->input('report_date_start');
+					$start = date('Y-m-d', strtotime($start));
+					$end = $request->input('report_date_end');
+					$end = date('Y-m-d', strtotime($end));
+					$query->whereBetween('complete_date',[$start, $end]);
+			}
+			if($request->has('task_status'))
+				$query->where('billed',$request->input('task_status'));
+
+			$tasks = $query->pluck('id')->all();
+
+			$task_lists = \App\TimeEntries::selectRaw('user_id, task_id, SUM(hour) as hours')->whereIn('task_id', $tasks)->groupBy('task_id')->groupBy('user_id')->get()->toArray();
+
+			$tfoot_table = '<tfoot><tr> <th></th> <th></th> <th></th> <th>Totals</th> <th>0</th>';
+			$user_list_ids = array_count_values(array_column($task_lists, 'user_id')); 
+			$columns[] = array("title"=>"#", "data" =>"id");
+			$columns[] = array("title"=>"Client", "data" =>"client_name");
+			$columns[] = array("title"=>"Task", "data" =>"task_title");
+			$columns[] = array("title"=>"Task Type", "data" =>"task_type");
+			$columns[] = array("title"=>"Client Hour", "data" =>"hour");
+			foreach($user_list_ids as $user_id=>$count){
+				$columns[] = array("title"=>$user_list[$user_id], "data" =>$user_id);
+				$tfoot_table .= '<th>0</th>';
+			}
+			$columns[] = array("title"=>"Total", "data" =>"hour_total");
+			$tfoot_table .= '<th>0</th> </tr></tfoot>';
+			$i=0;
+			$already_task_ids = array();
+			
+			$values = fetchCustomValues($this->form);
+
+			foreach($task_lists as $t){
+				$task_id = $t['task_id'];
+				if(array_search($task_id, $already_task_ids) != ''){
+					$s = array_search($task_id, $already_task_ids);
+					$s = $s-2;
+					$hours = round($t['hours'],2);
+					$user_id = $t['user_id'];
+					$datas[$s][$user_id] = $hours;
+					if (array_key_exists("hour_total",$datas[$s])){
+						$hour_toal = $datas[$s]['hour_total'] + $hours;
+						$datas[$s]['hour_total'] = round($hour_toal,2);
+					}else{ $datas[$s]['hour_total'] = $hours;}
+					
+				}else{
+					$already_task_ids[$i+2] = $task_id;
+					$task = Task::find($task_id);
+					$datas[$i]['id'] = $i+1;
+					$datas[$i]['client_name'] = $task->TaskClient->full_name_with_company;
+					$datas[$i]['task_title'] = $task->title;
+					$datas[$i]['task_type'] = $task->TaskCategory->name;
+
+					if(isset($values[$task_id][1]) && $values[$task_id][1] != '') {
+						$datas[$i]['hour'] = $values[$task_id][1];
+					}else{
+						$datas[$i]['hour'] = 0;
+					}
+
+					$hours = round($t['hours'],2);
+					foreach($user_list_ids as $user_id=>$count){
+						$datas[$i][$user_id] = ($t['user_id']==$user_id) ? $hours : '';
+					}
+					if (array_key_exists("hour_total",$datas[$i])){
+						$hour_toal = $datas[$i]['hour_total'] + $hours;
+						$datas[$i]['hour_total'] = round($hour_toal,2);
+					}else{ $datas[$i]['hour_total'] = $hours;}
+
+					$datas[$i]['tid'] = $task->id;
+					$i++;
+				}
+					
+			}
+			
+			//$rows[] = $tasks;
+			//$rows[] = $task_lists;
+			$rows['columns'] = $columns;
+			$rows['data'] = $datas;
+			$rows['tfoot'] = $tfoot_table;
+			//$rows['user_count'] = count($user_list_ids);
+			//$rows[] = $already_task_ids;
+		}
+		return json_encode($rows);
+	}
+	
+	public function monthlyTaskSummary(){
+        $data = array(
+				trans('messages.option'),
+        		trans('messages.client'),
+				trans('messages.sub').' '.trans('messages.client'),
+				trans('messages.task').'/'.trans('messages.service').' '.trans('messages.type'),
+        		trans('messages.period').' '.trans('messages.end').' '.trans('messages.date'),
+				trans('messages.task'),
+				trans('messages.status'),
+				trans('messages.receive').' '.trans('messages.date'),
+        		trans('messages.complete').' '.trans('messages.date'),
+				trans('messages.billed_status'),
+        		trans('messages.manager'),
+				trans('messages.user'),
+				trans('messages.start').' '.trans('messages.date'),
+        		trans('messages.submit').' '.trans('messages.date'),
+				'User`s Hours',
+				'Estimated '.trans('messages.hour'),
+        		);
+
+        $menu = 'report,monthly_task_summary';
+        $table_data['monthly-task-summary-table'] = array(
+			'source' => 'task-summary',
+			'title' => 'Monthly Task Summary',
+			'id' => 'monthly-task-summary-table',
+			'form' => 'monthly-task-summary-form',
+			'data' => $data
+		);
+		/*
+		$query = \App\User::with('profile')->whereHas('profile',function($qry){
+            $qry->where('designation_id','3');
+        });
+        $managers = $query->get()->pluck('full_name_with_designation','id')->all();
+		$query = getAccessibleUser();
+        $users = $query->get()->pluck('full_name','id')->all();*/
+		
+		$task_categories = \App\TaskCategory::all()->pluck('name','id')->all();
+        $assets = ['datatable','daterangepicker'];
+
+		return view('task.monthly_task_summary',compact('table_data','menu','assets','task_categories'));
+	}
+
+	public function monthlyTaskSummaryLists(Request $request)
+	{
+		$rows=array();
+		$start = Carbon::now()->firstOfMonth();
+        $end = Carbon::now()->endOfMonth();
+		if($request->has('reportmonth')){
+			$reportmonth = $request->input('reportmonth');
+			$start = Carbon::createFromFormat('M Y', $reportmonth)->firstOfMonth();
+        	$end = Carbon::createFromFormat('M Y', $reportmonth)->endOfMonth();
+		}
+
+		$query = TimeEntries::with('task')->whereBetween('final_submit_date',[$start,$end]);
+	
+		/*$query->whereHas('task',function($q) use($start,$end){
+			$q->whereBetween('complete_date',[$start,$end]);
+		});*/
+		if($request->has('task_category_id')){
+			$query->whereHas('task',function($q) use($request){
+				$q->whereIn('task_category_id',$request->input('task_category_id'));
+			});
+		}	
+
+		$timeentries = $query->get();
+		$col_ids = getCustomColId($this->form);
+		$values = fetchCustomValues($this->form);
+		foreach($timeentries as $t){
+			$userprofiledetail = $t->userprofiledetail;
+			$TotalHours = 0;
+			$status = '';
+			$btn = $t->id;
+			if($t->task){
+				if($t->task->task_status_id){
+					$status = '<span class="label" style="background:'.$t->task->TaskStatus->color.'">'.$t->task->TaskStatus->name.'</span>';
+				}
+				$btn = '<div class="btn-group btn-group-xs">'.
+				'<a href="/task/'.$t->task->id.'" class="btn btn-xs btn-default"> <i class="fa fa-arrow-circle-right" data-toggle="tooltip" title="'.trans('messages.view').'"></i></a>
+			</div>';
+			}
+			$billedstatus = trans('messages.unbilled');
+			if($t->task->billed==2) $billedstatus = trans('messages.billed');
+			
+			$row = array(
+				$btn,
+				($t->task)?$t->task->taskClient->full_name_with_company:'',
+				($t->task)?$t->task->taskSubClient->name:'',
+				($t->task)?$t->task->TaskCategory->name:'',
+				($t->task)?showDateTime($t->task->period_end_date):'',
+				($t->task)?$t->task->title:'',
+				$status,
+				($t->task)?showDateTime($t->task->receive_date):'',
+				showDateTime($t->task->complete_date),
+				$billedstatus,
+				($t->task)?$t->task->TaskClient->ClientProfile->Manager->full_name:'',
+				$userprofiledetail->first_name.' '.$userprofiledetail->last_name,
+				showDateTime($t->submit_date),
+				showDateTime($t->final_submit_date),
+				round($t->hour,2)
+			);
+			if($t->task){
+				$id = $t->task->id;
+				foreach($col_ids as $col_id)
+					array_push($row,isset($values[$id][$col_id]) ? $values[$id][$col_id] : '');
+			}
+			$rows[] = $row;		
+		}
+		
+        $list['aaData'] = $rows;
+		
+        return json_encode($list);
+	}
+
+	/*** 
+	 * DASHBOARD TASK COUNT METHOD
+	 * Ajax Method
+	 * ***/
+	public function TaskCount(Request $request){
+		$rows=array();
+		if($request->has('reportmonth')){
+			$monthtype = 'start_date';
+			if($request->has('monthtype')){$monthtype = $request->input('monthtype');}
+			$reportmonth = $request->input('reportmonth');
+			$rows = $this->TaskCountPerMonthCommon($reportmonth, $monthtype);
+		}
+		if($request->has('ajax_submit')){
+            $response = ['data'=>$rows, 'message' => trans('messages.task').' Counts', 'status' => 'success']; 
+            return response()->json($response, 200, array('Access-Controll-Allow-Origin' => '*'));
+        }
+       // echo json_encode($rows);
+		exit;
+	}
+
+	public function topChart(){
+
+		$chart = array();
+		
+		if(\Auth::user()->Profile->Designation->Department->id != 1){
+			$users = \App\User::whereHas('profile.designation',function($q){
+				$q->where('department_id',\Auth::user()->Profile->Designation->Department->id);
+			})->get();
+		}else{
+			$users = \App\User::all();
+		}
+		foreach($users as $user){
+			$rating = 0;
+			$total_task = $user->Task->count();
+			foreach($user->Task as $task){
+				if($task->sub_task_rating)
+					$rating += getSubTaskRating($task->id,$user->id,1);
+				else
+					$rating += $task->pivot['rating'];
+			}
+
+			$average_rating = ($total_task) ? $rating/$total_task : 0;
+
+			$chart[] = array('rating' => $average_rating,
+								'id' => $user->id,
+								'name' => $user->full_name_with_designation,
+								'task' => $user->Task->count()
+								);
+		}
+
+		usort($chart, function($a, $b) {
+		    if($a['rating']==$b['rating']) return 0;
+		    return $a['rating'] < $b['rating']?1:-1;
+		});
+
+		$i = 0;
+		$j = 1;
+		$top_chart = array();
+		foreach($chart as $key => $value){
+			$i++;
+			if($i <= 5 && $value['rating']){
+				$value['rank'] = $j;
+				$top_chart[] = $value;
+				$j++;
+			}
+
+		}
+
+		return view('task.top_chart',compact('top_chart'));
+	}
+}

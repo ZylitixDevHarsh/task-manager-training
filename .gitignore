@@ -1,0 +1,57 @@
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Dependency directories
+/node_modules/
+/vendor
+
+# Composer / NPM logs
+composer.phar
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Laravel framework caches and runtime files
+/bootstrap/cache/*.php
+/bootstrap/cache/*.json
+/storage/*.key
+/storage/logs/*.log
+/storage/framework/cache/data/*
+/storage/framework/sessions/*
+/storage/framework/testing/*
+/storage/framework/views/*
+
+# Public/generated assets
+/public/hot
+/public/storage
+/public/build
+#/public/mix-manifest.json
+
+# Uploaded/generated app content
+#/uploads/
+
+# IDE and OS files
+/.idea/
+/.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Test and tooling caches
+/.phpunit.result.cache
+/.phpactor.json
+/coverage/
+
+# Local backups and dumps
+*.sql
+*.bak
+*.tmp
+
+#database files
+/config/db.php
+/config/database.php

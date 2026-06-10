@@ -1,0 +1,67 @@
+{
+    "name": "task-manager-us/app",
+    "description": "Task Manager US - Laravel application",
+    "type": "project",
+    "license": "proprietary",
+    "require": {
+        "php": "^7.1",
+        "felixkiss/uniquewith-validator": "~3.2",
+        "fideloper/proxy": "^4.4",
+        "guzzlehttp/guzzle": "^6.2",
+        "intervention/image": "^2.4",
+        "laravel/framework": "5.3.26",
+        "laravelcollective/html": "5.3.*",
+        "mews/purifier": "^2.1",
+        "nexmo/laravel": "~1.0",
+        "predis/predis": "^1.1",
+        "promphp/prometheus_client_php": "^1.0",
+        "zizaco/entrust": "5.2.x-dev"
+    },
+    "require-dev": {
+        "fzaninotto/faker": "~1.4",
+        "mockery/mockery": "0.9.*",
+        "phpunit/phpunit": "~5.7",
+        "symfony/css-selector": "3.1.*",
+        "symfony/dom-crawler": "3.1.*"
+    },
+    "autoload": {
+        "classmap": [
+            "database",
+             "app/Helper/Dumper.php"
+        ],
+        "psr-4": {
+            "App\\": "app/"
+        }, 
+        "files": [
+            "app/Helper/helper.php"
+        ]
+    },
+    "autoload-dev": {
+        "classmap": [
+            "tests/TestCase.php"
+        ]
+    },
+    "scripts": {
+        "post-root-package-install": [
+            "php -r \"file_exists('.env') || copy('.env.example', '.env');\""
+        ],
+        "post-create-project-cmd": [
+            "php artisan key:generate"
+        ],
+        "post-install-cmd": [
+            "Illuminate\\Foundation\\ComposerScripts::postInstall",
+            "php artisan optimize"
+        ],
+        "post-update-cmd": [
+            "Illuminate\\Foundation\\ComposerScripts::postUpdate",
+            "php artisan optimize"
+        ]
+    },
+    "config": {
+        "optimize-autoloader": true,
+        "sort-packages": true,
+        "allow-plugins": {
+            "kylekatarnls/update-helper": true
+        }
+    }
+}
