@@ -5,7 +5,7 @@
 
 # Dependency directories
 /node_modules/
-/vendor
+#/vendor
 
 # Composer / NPM logs
 composer.phar
